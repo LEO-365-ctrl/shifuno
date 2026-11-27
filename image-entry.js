@@ -34,7 +34,7 @@ window.ImageEntry = class {
       if (!names.includes(this.selected)) this.selected = names[0] ?? '';
       this.changed(); this.renderPeople();
     });
-    root.querySelector('.entry-person').addEventListener('change', e => { this.selected = e.target.value; this.renderDays(); });
+    root.querySelector('.entry-person').addEventListener('change', e => { this.selected = e.target.value; this.renderDays(); this.revealCrops(); });
     // 理由を読んで記号を見直したら「確認しました」で印を外す。
     root.addEventListener('click', e => { if (e.target.closest('.entry-ack') && this.why[this.selected]) { delete this.why[this.selected]; this.renderPeople(false); } });
     root.querySelector('.entry-days').addEventListener('change', e => {
@@ -80,11 +80,17 @@ window.ImageEntry = class {
     const choices = Object.entries(this.codes).map(([code,c]) => [code, c.kind === 'work' ? `${code} · ${c.start}–${c.end}` : code]);
     this.root.querySelector('.entry-days').innerHTML = days && name ? Array.from({length:days}, (_,i) => {
       const day = i+1, value = Object.hasOwn(this.draft.cells, name) ? this.draft.cells[name][day] ?? '' : '';
-      const need = this.need[name]?.has(String(day)), crop = need && this.crops[name]?.[day];
+      // 画像のマス（読めた日も）を入力欄の左に出す。crop は元画像のそのマスを拡大して見せる style（app.js が作る）。
+      const need = this.need[name]?.has(String(day)), crop = this.crops[name]?.[day], cls = [need && 'need', crop && 'has-crop'].filter(Boolean).join(' ');
       // 確認が必要な日は、プルダウンの横に「＋」：一覧に無い記号を足して、そのままこの日に入れる（app.js が受け持つ）。
-      return `<label${need ? ` class="need${crop ? ' has-crop' : ''}"` : ''}><span>${day}日</span>${crop ? `<img class="need-crop" src="${esc(crop)}" alt="画像のこのマス">` : ''}<select data-day="${day}" aria-label="${esc(name)} ${day}日の勤務"><option value="">未確認</option>${choices.map(([c,l]) => `<option value="${esc(c)}"${value===c?' selected':''}>${esc(l)}</option>`).join('')}</select>${need ? `<button type="button" class="entry-add" data-day="${day}" aria-label="${day}日に入れる記号を新しく追加"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>` : ''}</label>`;
+      return `<label${cls ? ` class="${cls}"` : ''}><span>${day}日</span>${crop ? `<span class="cell-crop" role="img" aria-label="画像の${day}日のマス" style="${esc(crop)}"></span>` : ''}<select data-day="${day}" aria-label="${esc(name)} ${day}日の勤務"><option value="">未確認</option>${choices.map(([c,l]) => `<option value="${esc(c)}"${value===c?' selected':''}>${esc(l)}</option>`).join('')}</select>${need ? `<button type="button" class="entry-add" data-day="${day}" aria-label="${day}日に入れる記号を新しく追加"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>` : ''}</label>`;
     }).join('') : '<p>年月と氏名を入力すると、日別の入力欄が表示されます。</p>';
     this.count(); this.renderHints();
+  }
+  // 人を切り替えたとき、画像のマスが上から順にふわっと並ぶ。
+  revealCrops() {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    this.root.querySelectorAll('.entry-days .cell-crop').forEach((el, i) => el.animate([{ opacity: 0, transform: 'translateX(-8px) scale(.94)' }, { opacity: 1, transform: 'none' }], { duration: 320, delay: Math.min(i, 12) * 22, easing: 'cubic-bezier(.22,1,.36,1)', fill: 'backwards' }));
   }
   fillSimilar(k, day, code) {
     if (!this.similar || k < 0) return;

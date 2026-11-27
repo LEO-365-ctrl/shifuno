@@ -1210,23 +1210,21 @@ function csvOfDraft(draft) {
   const rows = [[draft.month, ...draft.names], ...Array.from({ length: days }, (_, i) => [String(i + 1), ...draft.names.map(n => draft.cells[n][i + 1])])];
   return [{ name: `画像読み取り-${draft.month}.csv`, text: rows.map(r => r.map(quote).join(',')).join('\n') }];
 }
-// 確認が必要なマスを、元画像から切り抜いて拡大した小さな画像にする（入力欄の横に出す）。
+// 全部のマス（読めたマスも）について、元画像のそのマスを拡大して入力欄の横に出す（読み違いを見比べられるように）。
+// 元画像は1枚だけ持ち、各マスはその一部を背景として拡大して見せる（何百マスも切り抜くより軽い）。
+const CROP_W = 84, CROP_H = 34;
 async function cropCells(imageData, read, hints) {
   const src = document.createElement('canvas'); src.width = imageData.width; src.height = imageData.height;
   src.getContext('2d').putImageData(imageData, 0, 0);
-  const crops = {};
-  let left = 40;
-  for (const [name, days] of Object.entries(hints.cells)) {
-    const col = read.columns[hints.columnOf[name]]; if (!col) continue;
-    for (const day of days) {
-      if (left-- <= 0) break;
-      const b = col.cells[day - 1]?.box; if (!b) continue;
-      const pad = 2, w = b.x1 - b.x0 + pad * 2, h = b.y1 - b.y0 + pad * 2, c = document.createElement('canvas');
-      c.width = w * 3; c.height = h * 3;
-      const x = c.getContext('2d'); x.imageSmoothingEnabled = true; x.drawImage(src, b.x0 - pad, b.y0 - pad, w, h, 0, 0, c.width, c.height);
-      const blob = await new Promise(r => c.toBlob(r, 'image/png'));
-      if (blob) (crops[name] ??= {})[day] = URL.createObjectURL(blob);
-    }
+  const blob = await new Promise(r => src.toBlob(r, 'image/png'));
+  if (!blob) return {};
+  const url = URL.createObjectURL(blob), crops = {};
+  for (const [name, k] of Object.entries(hints.columnOf)) {
+    read.columns[k]?.cells.forEach((c, i) => {
+      const b = c.box; if (!b) return;
+      const pad = 2, w = b.x1 - b.x0 + pad * 2, h = b.y1 - b.y0 + pad * 2, s = Math.min(CROP_W / w, CROP_H / h), px = v => `${+(v * s).toFixed(1)}px`;
+      (crops[name] ??= {})[i + 1] = `width:${px(w)};height:${px(h)};background:url(${url}) ${px(pad - b.x0)} ${px(pad - b.y0)}/${px(src.width)} ${px(src.height)} no-repeat #fff`;
+    });
   }
   return crops;
 }
@@ -1504,40 +1502,121 @@ renameInput.addEventListener('input', () => { $('.rename-error').textContent = '
 renameModal.addEventListener('cancel', e => { e.preventDefault(); closeRename(); });
 renameModal.addEventListener('keydown', e => { e.stopPropagation(); });
 
-// ---- 共有（サーバーなし）：選んだ月の勤務表（全員分）を文字にして LINE などで送り、相手は貼り付けて取り込む ----
-// 文字の形：「SHIFUNO:1:z:」の後に、勤務表（JSON）を縮めて base64url にしたもの（z は圧縮、j は圧縮なし）。
+// ---- 共有（サーバーなし）：選んだ月の勤務表（全員分）をリンクにして LINE などで送り、相手はリンクを開くか貼り付けて取り込む ----
+// リンクの形：シフノのアドレス +「#s=」の後に、勤務表を算術符号で詰めて base64url にしたもの（# より後ろは公開先のサーバーにも送られない）。
+// 「?openExternalBrowser=1」は、LINE でリンクを開いたときに LINE の中ではなく普段のブラウザで開かせる印。
+// 前の形（「SHIFUNO:1:z:」の後に JSON を縮めたもの。z は圧縮、j は圧縮なし）も受け取れる。
 // 受け取った勤務表は CSV と同じ形に組み立てて、CSV の登録と同じ流れ（照合 → 確認 → 上書き確認 → 保存）に乗せる。
-const SHARE_RE = /SHIFUNO:1:([zj]):([A-Za-z0-9_-]+)/;
+const SHARE_V1 = /SHIFUNO:1:([zj]):([A-Za-z0-9_-]+)/, SHARE_LINK = /[#?&]s=([A-Za-z0-9_-]{8,})/;
+const isShareText = text => SHARE_V1.test(text) || SHARE_LINK.test(text);
 const b64url = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
 const unb64url = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 const pipeBytes = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
 const shareMonths = () => Object.keys(DATA.months).filter(k => Object.keys(DATA.months[k].shifts ?? {}).some(id => people.some(p => p.id === id))).sort();
 const shareRows = key => Object.entries(DATA.months[key]?.shifts ?? {}).map(([id, codes]) => [people.find(p => p.id === id)?.name, codes]).filter(([n]) => n);
-// 設定で足した記号を使っている月を送るときは、その記号も一緒に送る（受け取った側に無ければ自動で足す）。
-const shareCodes = keys => Object.fromEntries(Object.entries(DATA.codes)
-  .filter(([k, v]) => v.custom && keys.some(key => shareRows(key).some(r => r[1].split(/\s+/).includes(k))))
-  .map(([k, v]) => [k, v.kind === 'work' ? { kind: v.kind, start: v.start, end: v.end } : { kind: v.kind }]));
-async function encodeShare(keys) {
-  const codes = shareCodes(keys);
-  const raw = new TextEncoder().encode(JSON.stringify({ v: 1, m: keys.map(key => [key, shareRows(key)]), ...(Object.keys(codes).length ? { c: codes } : {}) }));
-  const z = typeof CompressionStream === 'function';
-  return `SHIFUNO:1:${z ? 'z' : 'j'}:${b64url(z ? await pipeBytes(raw, new CompressionStream('deflate-raw')) : raw)}`;
+// よく使う記号は番号で送る（この並びは変えない。変えると、前に送ったリンクを読めなくなる）。それ以外の記号は文字と種類・時間を一緒に送る。
+const SHARE_STD = ['A', 'B', 'D', 'F', 'Z', '公休', '希休', '有休', '育休', '外出', '?'], SHARE_KINDS = ['work', 'off', 'other'];
+// 算術符号：区間 [L/Q, (L+R)/Q) を記号ごとに狭めていき、最後にその中に入る一番短い2進の小数を送る。整数（BigInt）で計算するので丸めの誤差が出ない。
+class ShareWriter {
+  L = 0n; R = 1n; Q = 1n;
+  put(c, f, t) { this.L = this.L * BigInt(t) + this.R * BigInt(c); this.R *= BigInt(f); this.Q *= BigInt(t); }
+  num(v, n) { this.put(v, 1, n); }
+  text(s, max) { this.num(s.length - 1, max); for (let i = 0; i < s.length; i++) this.num(s.charCodeAt(i), 65536); }
+  bytes() {
+    for (let n = 8n; ; n += 8n) {
+      const x = (this.L * (1n << n) + this.Q - 1n) / this.Q;
+      if (x * this.Q >= (this.L + this.R) * (1n << n)) continue;
+      const out = new Uint8Array(Number(n / 8n));
+      for (let i = out.length - 1, v = x; i >= 0; i--, v >>= 8n) out[i] = Number(v & 255n);
+      return out;
+    }
+  }
+}
+class ShareReader {
+  L = 0n; R = 1n; Q = 1n;
+  constructor(bytes) { this.x = bytes.reduce((v, b) => (v << 8n) | BigInt(b), 0n); this.n = BigInt(bytes.length * 8); }
+  peek(t) { return Number(((this.x * this.Q - (this.L << this.n)) * BigInt(t)) / (this.R << this.n)); }
+  take(c, f, t) { this.L = this.L * BigInt(t) + this.R * BigInt(c); this.R *= BigInt(f); this.Q *= BigInt(t); }
+  num(n) { const v = this.peek(n); if (!(v >= 0 && v < n)) throw new Error('range'); this.take(v, 1, n); return v; }
+  text(max) { const len = this.num(max) + 1; let s = ''; for (let i = 0; i < len; i++) s += String.fromCharCode(this.num(65536)); return s; }
+}
+// マスの記号の確率：その人がそれまでに使った回数を重く、全員の回数を軽く数える（送る側と受け取る側で同じ数え方をする）。
+function shareCellModel(k) {
+  const all = new Array(k).fill(0); let mine = all.slice();
+  return { person() { mine = new Array(k).fill(0); }, freqs: () => all.map((g, i) => 6 * mine[i] + 2 * g + 1), seen(i) { mine[i]++; all[i]++; } };
+}
+const toMin = t => { const m = /^(\d{1,2}):(\d{2})$/.exec(t ?? ''); return m ? Math.min(2879, +m[1] * 60 + +m[2]) : 0; };
+const fromMin = v => `${Math.floor(v / 60)}:${String(v % 60).padStart(2, '0')}`;
+// 途中で切れたリンクを見分けるための印（中身から計算した12ビット）。
+const shareCheck = (key, rows, dict) => { let h = 2166136261; for (const ch of JSON.stringify([key, rows, dict])) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0; return h % 4096; };
+function encodeShare(key) {
+  const [y, m] = parseKey(key), days = new Date(y, m, 0).getDate();
+  const rows = shareRows(key).slice(0, 100).map(([name, codes]) => { const c = codes.trim().split(/\s+/); return [name.slice(0, 40), Array.from({ length: days }, (_, i) => c[i] || '?')]; });
+  const dict = [...new Set(rows.flatMap(r => r[1]))];
+  const w = new ShareWriter();
+  w.num(2, 8); w.num(y - 2000, 101); w.num(m - 1, 12); w.num(rows.length - 1, 100);
+  for (const [name] of rows) w.text(name, 40);
+  w.num(dict.length - 1, 64);
+  for (const code of dict) {
+    const std = SHARE_STD.indexOf(code);
+    w.num(std < 0 ? SHARE_STD.length : std, SHARE_STD.length + 1);
+    if (std >= 0) continue;
+    const def = DATA.codes[code] ?? { kind: 'other' }, kind = Math.max(0, SHARE_KINDS.indexOf(def.kind));
+    w.text(code.slice(0, 8), 8); w.num(kind, 3);
+    if (def.kind === 'work') { w.num(toMin(def.start), 2880); w.num(toMin(def.end), 2880); }
+  }
+  const model = shareCellModel(dict.length);
+  for (const [, cells] of rows) {
+    model.person();
+    for (const code of cells) { const i = dict.indexOf(code), f = model.freqs(); w.put(f.slice(0, i).reduce((a, b) => a + b, 0), f[i], f.reduce((a, b) => a + b, 0)); model.seen(i); }
+  }
+  w.num(shareCheck(key, rows, dict), 4096);
+  return `${new URL('./', location.href).href}?openExternalBrowser=1#s=${b64url(w.bytes())}`;
+}
+function decodeShareLink(code) {
+  const r = new ShareReader(unb64url(code));
+  if (r.num(8) !== 2) throw new Error('version');
+  const y = 2000 + r.num(101), m = r.num(12) + 1, key = monthKey(y, m), days = new Date(y, m, 0).getDate();
+  const names = Array.from({ length: r.num(100) + 1 }, () => r.text(40));
+  const dict = [], codes = [];
+  for (let n = r.num(64) + 1; n > 0; n--) {
+    const std = r.num(SHARE_STD.length + 1);
+    if (std < SHARE_STD.length) { dict.push(SHARE_STD[std]); continue; }
+    const code = r.text(8), kind = SHARE_KINDS[r.num(3)];
+    dict.push(code); codes.push([code, kind === 'work' ? { kind, start: fromMin(r.num(2880)), end: fromMin(r.num(2880)) } : { kind }]);
+  }
+  const model = shareCellModel(dict.length);
+  const rows = names.map(name => {
+    model.person();
+    return [name, Array.from({ length: days }, () => {
+      const f = model.freqs(), t = f.reduce((a, b) => a + b, 0), v = r.peek(t);
+      if (!(v >= 0 && v < t)) throw new Error('range');
+      let i = 0, c = 0; while (c + f[i] <= v) c += f[i++];
+      r.take(c, f[i], t); model.seen(i); return dict[i];
+    })];
+  });
+  if (r.num(4096) !== shareCheck(key, rows, dict)) throw new Error('check');
+  return { months: [[key, rows.map(([name, cells]) => [name, cells.join(' ')])]], codes };
 }
 async function decodeShare(text) {
-  const hit = String(text).match(SHARE_RE);
-  if (!hit) throw new Error('シフノの共有が見つかりません。届いたメッセージをまるごとコピーして貼り付けてください。');
+  const link = String(text).match(SHARE_LINK), hit = String(text).match(SHARE_V1);
+  if (!link && !hit) throw new Error('シフノの共有が見つかりません。届いたメッセージをまるごとコピーして貼り付けてください。');
   let data;
   try {
-    let bytes = unb64url(hit[2]);
-    if (hit[1] === 'z') bytes = await pipeBytes(bytes, new DecompressionStream('deflate-raw'));
-    data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (link) data = decodeShareLink(link[1]);
+    else {
+      let bytes = unb64url(hit[2]);
+      if (hit[1] === 'z') bytes = await pipeBytes(bytes, new DecompressionStream('deflate-raw'));
+      const old = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      if (old?.v !== 1) throw new Error('version');
+      data = { months: old.m, codes: old.c && typeof old.c === 'object' && !Array.isArray(old.c) ? Object.entries(old.c) : [] };
+    }
   } catch { throw new Error('共有の内容を読み取れませんでした。途中で切れていないか確かめて、もう一度コピーしてください。'); }
-  const ok = data?.v === 1 && Array.isArray(data.m) && data.m.length >= 1 && data.m.length <= 12 && data.m.every(m => Array.isArray(m) && /^(20\d{2}|2100)-(0[1-9]|1[0-2])$/.test(m[0]) && Array.isArray(m[1]) && m[1].length >= 1 && m[1].length <= 100
+  const ok = Array.isArray(data.months) && data.months.length >= 1 && data.months.length <= 12 && data.months.every(m => Array.isArray(m) && /^(20\d{2}|2100)-(0[1-9]|1[0-2])$/.test(m[0]) && Array.isArray(m[1]) && m[1].length >= 1 && m[1].length <= 100
     && m[1].every(r => Array.isArray(r) && typeof r[0] === 'string' && r[0].trim() && r[0].length <= 40 && typeof r[1] === 'string' && r[1].length <= 1000));
-  const codes = data.c && typeof data.c === 'object' && !Array.isArray(data.c) ? Object.entries(data.c).slice(0, 40)
-    .filter(([k, v]) => typeof k === 'string' && [...k].length <= 8 && ['work', 'off', 'other'].includes(v?.kind)) : [];
+  const codes = data.codes.slice(0, 40).filter(([k, v]) => typeof k === 'string' && k.trim() && [...k].length <= 8 && SHARE_KINDS.includes(v?.kind));
   if (!ok) throw new Error('共有の内容が正しくありません。もう一度コピーしてください。');
-  return { months: data.m, codes };
+  return { months: data.months, codes };
 }
 // 受け取った勤務表 → CSV の登録と同じ形のファイル（1行目：年月,氏名…／2行目から：日,記号…）。
 function shareFiles(months) {
@@ -1675,16 +1754,15 @@ function rebuildShare() {
   note.innerHTML = key ? `${Number(key.slice(5))}月の勤務表（${shareRows(key).length}人分）を送ります` : '送る月を選んでください';
   if (shareModal.open && !reduced()) note.animate([{ opacity: .3, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }], { duration: 240, easing: EASE });
   if (!key) return;
-  encodeShare([key]).then(code => {
-    if (run === shareBuild) shareText = `シフノのシフト（${fmtMonth(key)}）\nシフノを開いて「＋シフトを登録」→「共有を受け取る」に、このメッセージをまるごと貼り付けてください。\n${code}`;
-  }, () => { if (run === shareBuild) modalError(shareModal, '共有する文字を作れませんでした。もう一度お試しください。'); });
+  try { shareText = `シフノのシフト（${fmtMonth(key)}）\nリンクを開くと、シフノで取り込めます。\n${encodeShare(key)}`; }
+  catch { if (run === shareBuild) modalError(shareModal, '共有のリンクを作れませんでした。もう一度お試しください。'); }
 }
 async function sendShare() {
   const text = shareText;
   if (!text) return;
   modalError(shareModal, '');
   if (navigator.share) {
-    try { await navigator.share({ text }); await hideSheetModal(shareModal); doneToast('共有しました<br><small>相手はシフノの「共有を受け取る」で取り込めます。</small>'); return; }
+    try { await navigator.share({ text }); await hideSheetModal(shareModal); doneToast('共有しました<br><small>相手はリンクを開くと、シフノで取り込めます。</small>'); return; }
     catch (e) { if (e?.name === 'AbortError') return; }
   }
   // 共有画面が使えないとき：文字をコピーして、LINE などに自分で貼り付けて送ってもらう。
@@ -1713,7 +1791,7 @@ function openReceive() {
 // 貼り付けた内容が共有なら、「取り込む」を押さなくてもそのまま確認画面へ進む。
 // iPhone では、ほかのアプリでコピーした内容を読むたびに「ペースト」の確認が出る（省けない）ので、その次の1回を省く。
 function autoReceive() {
-  if (!SHARE_RE.test(receiveText.value) || !receiveModal.open || receiveModal.classList.contains('is-closing')) return false;
+  if (!isShareText(receiveText.value) || !receiveModal.open || receiveModal.classList.contains('is-closing')) return false;
   if (!reduced()) {
     receiveText.animate([{ boxShadow: '0 0 0 3px #67c8ff99' }, { boxShadow: '0 0 0 0 #67c8ff00' }], { duration: 520, easing: 'ease-out' });
     $('.receive-yes').animate([{ transform: 'scale(1)' }, { transform: 'scale(.94)', offset: .4 }, { transform: 'none' }], { duration: 300, easing: EASE });
@@ -1727,17 +1805,21 @@ async function pasteReceive() {
     if (!autoReceive()) modalError(receiveModal, 'コピーした内容に、シフノの共有が見つかりません。届いたメッセージをまるごとコピーし直してください。', receiveText);
   } catch { modalError(receiveModal, '貼り付けできませんでした。入力欄を長押しして「ペースト」を選んでください。'); receiveText.focus(); }
 }
+// 共有（リンクやメッセージ）を読み、送った側で足した記号がこの端末に無ければ先に足しておく（無いと「未定義の記号」で取り込めない）。
+async function readShare(text) {
+  const { months, codes } = await decodeShare(text);
+  for (const [code, def] of codes) {
+    if (Object.hasOwn(DATA.codes, code)) continue;
+    try { acceptData((await api('/api/code', { code, kind: def.kind, start: def.start, end: def.end })).data); } catch {}
+  }
+  return months;
+}
 let receiving = false;
 async function takeReceive() {
   if (receiving) return;   // 自動で進むのと「取り込む」が重なっても1回だけ
   receiving = true;
   try {
-    const { months, codes } = await decodeShare(receiveText.value);
-    // 送った側で足した記号がこの端末に無ければ、先に足しておく（無いと「未定義の記号」で取り込めない）。
-    for (const [code, def] of codes) {
-      if (Object.hasOwn(DATA.codes, code)) continue;
-      try { acceptData((await api('/api/code', { code, kind: def.kind, start: def.start, end: def.end })).data); } catch {}
-    }
+    const months = await readShare(receiveText.value);
     await hideSheetModal(receiveModal);
     runImport('share', shareFiles(months));
   } catch (e) { modalError(receiveModal, e.message, receiveText); }
@@ -1752,6 +1834,62 @@ $('.receive-close').addEventListener('click', () => hideSheetModal(receiveModal)
 receiveText.addEventListener('input', () => modalError(receiveModal, ''));
 receiveModal.addEventListener('cancel', e => { e.preventDefault(); hideSheetModal(receiveModal); });
 receiveModal.addEventListener('keydown', e => { e.stopPropagation(); });
+
+// ---- 共有のリンクから開いたとき ----
+// この端末のシフノの保存先で開いたなら、そのまま取り込みの確認画面へ（保存するまでは何も変わらない）。
+// iPhone の Safari や LINE の中のブラウザは、ホーム画面のシフノと保存先が別なので、ここでは取り込まずにリンクをコピーしてもらう。
+const linkModal = $('.link-modal');
+let linkText = '';
+async function openShareLink() {
+  if (!/^#s=[A-Za-z0-9_-]+$/.test(location.hash)) return;
+  const link = location.href;
+  history.replaceState(null, '', location.pathname);   // 再読み込みで二重に取り込まないよう、アドレスから外す
+  let months;
+  try { ({ months } = await decodeShare(link)); }
+  catch (e) { hideToastLater(showToast({ text: `共有のリンクを読み取れませんでした<br><small>${esc(e.message)}</small>`, warn: true }), 6000); return; }
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const inApp = /\bLine\/|FBA[NV]|Instagram/i.test(navigator.userAgent);
+  if (standalone || (!ios && !inApp)) {
+    if (job && !job.done) { expandImporter(); return; }
+    try { runImport('share', shareFiles(await readShare(link))); }
+    catch (e) { hideToastLater(showToast({ text: `共有を取り込めませんでした<br><small>${esc(e.message)}</small>`, warn: true }), 6000); }
+    return;
+  }
+  linkText = link;
+  const [key, rows] = months[0];
+  $('.link-note').textContent = `${Number(key.slice(5))}月の勤務表（${rows.length}人分）`;
+  $('.link-why').innerHTML = ios ? 'ホーム画面のシフノで取り込みます。' : 'このブラウザでは取り込めません。<br>シフノで取り込みます。';
+  $('.link-copy').innerHTML = 'リンクをコピー';
+  linkModal.querySelectorAll('.link-steps li').forEach((li, i) => li.className = i ? '' : 'next');
+  $('.link-fallback').hidden = true;
+  modalError(linkModal, '');
+  showSheetModal(linkModal, $('.link-copy'));
+}
+// コピーすると、1つ目の手順に印が付き、次の手順（ホーム画面のシフノを開く）が光る。
+async function copyShareLink() {
+  const btn = $('.link-copy'), steps = [...linkModal.querySelectorAll('.link-steps li')];
+  try { await navigator.clipboard.writeText(linkText); }
+  catch {
+    const box = $('.link-fallback');
+    box.value = linkText; box.hidden = false; box.focus(); box.select();
+    modalError(linkModal, 'コピーできませんでした。上のリンクを長押しして、すべてコピーしてください。');
+    return;
+  }
+  modalError(linkModal, '');
+  btn.innerHTML = `${CHECK}コピーしました`;
+  steps[0].className = 'done'; steps[0].querySelector('i').innerHTML = CHECK; steps[1].className = 'next';
+  if (reduced()) return;
+  btn.animate([{ transform: 'scale(1)' }, { transform: 'scale(.94)', offset: .35 }, { transform: 'scale(1.03)', offset: .7 }, { transform: 'none' }], { duration: 420, easing: EASE });
+  steps[0].querySelector('i').animate([{ transform: 'scale(.4) rotate(-30deg)' }, { transform: 'scale(1.2)', offset: .6 }, { transform: 'none' }], { duration: 480, easing: EASE });
+  steps[1].animate([{ transform: 'none' }, { transform: 'translateX(4px)', offset: .3 }, { transform: 'translateX(-2px)', offset: .6 }, { transform: 'none' }], { duration: 520, delay: 180, easing: EASE });
+}
+$('.link-copy').addEventListener('click', copyShareLink);
+$('.link-no').addEventListener('click', () => hideSheetModal(linkModal));
+$('.link-close').addEventListener('click', () => hideSheetModal(linkModal));
+linkModal.addEventListener('cancel', e => { e.preventDefault(); hideSheetModal(linkModal); });
+linkModal.addEventListener('keydown', e => { e.stopPropagation(); });
+window.addEventListener('hashchange', openShareLink);
 
 // ---- メンバー一覧の右下：共有・設定 ----
 const footShare = $('.foot-share'), footSettings = $('.foot-settings');
@@ -2711,6 +2849,8 @@ document.addEventListener('visibilitychange', () => {
 });
 // 保存できない環境や、iPhone の Safari で開いているときの注意（いつものお知らせ表示を使う）。
 if (LocalShift.warning) setTimeout(() => showToast({ text: LocalShift.warning, warn: true }), reduced() ? 0 : 900);
+// 共有のリンクから開いたときは、カレンダーが出そろってから取り込みへ進む。
+setTimeout(openShareLink, reduced() ? 0 : 650);
 
 renderMonth();
 if (!reduced()) enterCalendar(0);

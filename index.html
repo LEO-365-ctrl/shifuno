@@ -534,6 +534,16 @@ svg.icon{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;s
 .receive-paste{display:flex;align-items:center;justify-content:center;gap:6px;margin:0 auto 12px;padding:8px 16px;border:0;border-radius:999px;background:light-dark(#eee7f3,#483951);color:inherit;font:inherit;font-size:13px;font-weight:650;cursor:pointer;
   transition:transform 180ms cubic-bezier(.22,1,.36,1)}
 .receive-paste:active{transform:scale(.95)}
+/* 共有のリンクを取り込めないブラウザで開いたとき：手順を3つ並べ、コピーすると1つ目に印が付いて次の手順が光る */
+.link-steps{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:8px;text-align:left;font-size:13px;line-height:1.6}
+.link-steps li{display:grid;grid-template-columns:24px 1fr;gap:10px;align-items:start;padding:9px 12px;border-radius:14px;background:light-dark(#f3edf9,#3a3049);transition:background-color 240ms ease,box-shadow 240ms ease}
+.link-steps i{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:12px;font-weight:750;background:light-dark(#e2d6ef,#514062);color:light-dark(#6d4f8e,#e3d0f5);transition:background-color 240ms ease,color 240ms ease}
+.link-steps i svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+.link-steps li.next{background:#67c8ff1f;box-shadow:inset 0 0 0 1.5px #67c8ff}
+.link-steps li.done{opacity:.7}
+.link-steps li.done i{background:#67c8ff;color:#12364f}
+.link-copy{display:flex;align-items:center;justify-content:center;gap:6px}
+.link-copy svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
 .receive-paste svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 /* 設定：勤務の記号の一覧（追加した記号は削除できる） */
 .overwrite-buttons.one{grid-template-columns:1fr}
@@ -631,7 +641,9 @@ svg.icon{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;s
 .entry-ack{justify-self:start;margin-top:4px;border:0;border-radius:999px;padding:6px 12px;background:var(--need);color:light-dark(#fff,#2b1d08);font:inherit;font-size:12px;font-weight:600;cursor:pointer}
 .entry-days label.need span{color:var(--need)}
 .entry-days label.has-crop{grid-template-columns:42px 84px minmax(0,1fr)}
-.need-crop{width:84px;height:34px;object-fit:contain;border-radius:8px;background:#fff;box-shadow:0 0 0 1.5px var(--need)}
+/* 画像のマス：大きさと位置は app.js が style で渡す（84×34 に収まる大きさ）。読めた日は控えめな枠、確認が必要な日は目立つ枠。 */
+.cell-crop{justify-self:center;align-self:center;border-radius:6px;box-shadow:0 0 0 1px light-dark(#d9cfe3,#5d4b6c)}
+.entry-days label.need .cell-crop{box-shadow:0 0 0 1.5px var(--need)}
 .entry-days label.need select{border-color:var(--need);background:var(--needbg);animation:need-pulse 1.6s ease-in-out 2}
 @keyframes need-pulse{50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--need) 25%,transparent)}}
 /* 読み取ったマス目の図（列ごとに立ち上がり、読めなかったマスだけ点滅） */
@@ -840,6 +852,25 @@ svg.icon{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;s
     <div class="overwrite-buttons">
       <button type="button" class="overwrite-no receive-no">やめる</button>
       <button type="button" class="overwrite-yes receive-yes">取り込む</button>
+    </div>
+  </dialog>
+  <!-- 共有のリンクを、取り込めないブラウザ（iPhone の Safari など）で開いたとき。見た目は上書き確認と同じ -->
+  <dialog class="overwrite-modal link-modal" aria-labelledby="link-title">
+    <button type="button" class="overwrite-close link-close" aria-label="閉じる"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    <div class="overwrite-emblem" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v11M8 11l4 4 4-4"/><path d="M5 13v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg></div>
+    <h2 id="link-title">シフトが届きました</h2>
+    <p class="overwrite-description share-note link-note"></p>
+    <p class="overwrite-description link-why"></p>
+    <ol class="link-steps">
+      <li><i>1</i><span>下の「リンクをコピー」を押す</span></li>
+      <li><i>2</i><span>ホーム画面の「シフノ」を開く</span></li>
+      <li><i>3</i><span>「＋シフトを登録」→「共有を受け取る」→「コピーした内容を貼り付け」</span></li>
+    </ol>
+    <textarea class="share-fallback link-fallback" readonly hidden aria-label="共有のリンク"></textarea>
+    <p class="rename-error" role="alert"></p>
+    <div class="overwrite-buttons">
+      <button type="button" class="overwrite-no link-no">閉じる</button>
+      <button type="button" class="overwrite-yes link-copy">リンクをコピー</button>
     </div>
   </dialog>
 
