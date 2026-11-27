@@ -203,7 +203,29 @@ function structure(g) {
 // ---- 読み取り ----
 function prepareTemplates(t) {
   const each = obj => Object.entries(obj ?? {}).map(([k, x]) => ({ key: k, bg: x.bg, color: x.color, v: decode(x.v), width: x.width }));
-  return { codes: each(t.codes), weeks: each(t.weeks), names: each(t.names) };
+  return { codes: [...each(t.codes), ...learnedTemplates(t.learned)], weeks: each(t.weeks), names: each(t.names) };
+}
+// 直した・確かめたマスの形（learned：1マスずつ持つ。local-store.js が覚える）を見本にする。
+// 1マスだけの形は揺れやすいので、記号・地の色・文字の色ごとに形の近いもの（相関 .9 以上）をまとめて平均する（最大4つ）。
+function learnedTemplates(list) {
+  const groups = new Map();
+  for (const x of Array.isArray(list) ? list : []) {
+    if (typeof x?.v !== 'string' || x.v.length !== CODE.w * CODE.h || typeof x.code !== 'string') continue;
+    const k = `${x.code}\n${x.bg}\n${x.color}`;
+    if (!groups.has(k)) groups.set(k, { code: x.code, bg: x.bg, color: x.color, vs: [] });
+    groups.get(k).vs.push(decode(x.v));
+  }
+  const out = [];
+  for (const { code, bg, color, vs } of groups.values()) {
+    const clusters = [];
+    for (const v of vs) {
+      let near = null, top = -1;
+      for (const c of clusters) { const s = corr(v, mean(c)); if (s > top) { top = s; near = c; } }
+      if (near && (top >= .9 || clusters.length >= 4)) near.push(v); else clusters.push([v]);
+    }
+    clusters.forEach((c, i) => out.push({ key: `${code}#${bg}/${color}#L${i}`, bg, color, v: mean(c), width: 0 }));
+  }
+  return out;
 }
 function best(vec, list, filter = () => true, n) {
   const scored = list.filter(filter).map(t => ({ key: t.key, s: corr(vec, t.v, n) })).sort((a, b) => b.s - a.s);
@@ -224,6 +246,29 @@ function decideCode(vec, list) {
   const pick = v => Float32Array.from(idx, i => v[i]), x = pick(vec), sa = corr(x, pick(a.t.v)), sb = corr(x, pick(b.t.v));
   const win = sa >= sb ? a : b, diff = Math.abs(sa - sb);
   return { code: win.code, s: win.s, gap, diff, ok: win.s >= LIMIT.code && diff >= LIMIT.tie };
+}
+// B と D：この表の文字（高さ10px ほど）では形がほぼ同じで、LINE で縮んだり画質が落ちたりすると D の中がにじんで B に近づく
+// （見本との近さで B が勝ってしまう）。そこで B か D になったマスは、真ん中の横線の濃さで決め直す。
+// 11月・10月・9月の画像を縮めたり圧縮したりした約3000マスで、B はほぼ 0.87 以上、D はほぼ 0.76 以下だった。
+// 間（BAR.d〜BAR.b）は推測せず未確認にする（取り違えて0件・未確認は今の約4分の1）。
+const BAR = { d: .8, b: .9 };
+function middleBar(v) {
+  const { w: W, h: H } = CODE, cols = [];
+  for (let x = 0; x < W; x++) { let s = 0; for (let y = 0; y < H; y++) s += v[y * W + x]; cols.push(s); }
+  const x0 = cols.findIndex(s => s > .8), x1 = W - 1 - [...cols].reverse().findIndex(s => s > .8);
+  if (x0 < 0) return 0;
+  // 左の縦線と右の丸みを除いた、文字の幅の中ほど（3〜7割）で、高さの真ん中あたりの行の一番濃いところ。
+  const wd = x1 - x0 + 1, a = Math.round(x0 + wd * .3), b = Math.round(x0 + wd * .7);
+  let top = 0;
+  for (let y = 5; y <= 10; y++) { let s = 0; for (let x = a; x <= b; x++) s += v[y * W + x]; top = Math.max(top, s / (b - a + 1)); }
+  return top;
+}
+function decideCodeBD(vec, list) {
+  const m = decideCode(vec, list);
+  if (m.code !== 'B' && m.code !== 'D') return m;
+  const bar = middleBar(vec), pick = bar >= BAR.b ? 'B' : bar <= BAR.d ? 'D' : null;
+  let s = -1; if (pick) for (const t of list) if (t.key.split('#')[0] === pick) s = Math.max(s, corr(vec, t.v));
+  return pick && s >= LIMIT.code ? { ...m, code: pick, s, bar, ok: true } : { ...m, bar, ok: false };
 }
 // 氏名は漢字の部分だけを比べる（月ごとに変わる末尾の「F」「21」などに左右されない）。
 function nameScore(cand, t) {
@@ -282,7 +327,7 @@ function read(img, templates, { today = new Date() } = {}) {
     const cells = s.dayRows.map(r => {
       const gl = glyph(g, r, c), [y0, y1] = g.rows[r], box = { x0: g.cols[c][0], y0, x1: g.cols[c][1], y1 };
       if (!gl.v) return { code: null, s: 0, empty: true, sample: null, box };
-      const m = decideCode(gl.v, T.codes.filter(t => t.bg === gl.bg && t.color === gl.color));
+      const m = decideCodeBD(gl.v, T.codes.filter(t => t.bg === gl.bg && t.color === gl.color));
       return { code: m.ok ? m.code : null, guess: m.code, s: m.s, gap: m.gap, diff: m.diff, box, sample: { bg: gl.bg, color: gl.color, v: encode(gl.v) } };
     });
     // nameBoxes：氏名のマス（上の氏名行・下の集計の氏名行）の位置。見本のない氏名を文字認識で読むときに使う。
@@ -363,5 +408,5 @@ function build(...sets) {
   return out;
 }
 
-window.ShiftReader = { read, samples, build, encode, decode, sizes: { CODE, NAME, DIGIT }, LIMIT, _internal: { analyze, structure, background, rectOf, bgClass, glyph, digitPieces, inkMap, digitVecs, corr, pieces } };
+window.ShiftReader = { read, samples, build, encode, decode, sizes: { CODE, NAME, DIGIT }, LIMIT, _internal: { analyze, structure, background, rectOf, bgClass, glyph, digitPieces, inkMap, digitVecs, corr, pieces, middleBar, learnedTemplates } };
 })();

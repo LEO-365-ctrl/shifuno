@@ -107,23 +107,29 @@ function prepare(data, files) {
 const HEX = /^[0-9a-f]+$/;
 const hexVec = s => Array.from(s, c => parseInt(c, 16) / 15);
 const vecHex = v => v.map(x => Math.max(0, Math.min(15, Math.round(x * 15))).toString(16)).join('');
-function hexCorr(a, b) {
-  const x = hexVec(a), y = hexVec(b), n = x.length; let sx = 0, sy = 0; for (let i = 0; i < n; i++) { sx += x[i]; sy += y[i]; }
-  let num = 0, dx = 0, dy = 0; for (let i = 0; i < n; i++) { const p = x[i] - sx / n, q = y[i] - sy / n; num += p * q; dx += p * p; dy += q * q; }
-  return dx && dy ? num / Math.sqrt(dx * dy) : 0;
-}
-// 平均に混ぜる（古い見本も残るよう、重みは最大30件分）。
+// 氏名の見本は平均に混ぜる（古い見本も残るよう、重みは最大30件分）。
 function blend(t, v) { const n = Math.min(t.n ?? 1, 30), a = hexVec(t.v), b = hexVec(v); t.v = vecHex(a.map((x, i) => (x * n + b[i]) / (n + 1))); t.n = (t.n ?? 1) + 1; }
+// 記号の形は、平均に混ぜず1マスずつ覚える（learned）。どのマスの形か（at：年月/日/人）も持つので、
+// あとでそのマスを直したら、間違えて覚えた形を外して、正しい記号として覚え直せる。読み取りでは image-reader.js が近いものをまとめて見本にする。
+// 覚えるのは、確認の画面で確かめて保存したマスと、カレンダーで直したマスだけ（自動で読んだだけの結果からは覚えない。app.js が送り分ける）。
+// 覚えておく数：記号・地の色・文字の色の組ごとに新しい10マスまで（全体で400マス、約220KB）。1枚で390マス覚えても、ほかの記号の分は押し出さない。
+const LEARN_EACH = 10, LEARN_MAX = 400, AT = /^\d{4}-\d{2}\/\d{1,2}\/[^\s/]{1,80}$/;
+const shapeOk = s => ['light', 'yellow', 'green', 'gray'].includes(s?.bg) && ['dark', 'red', 'white'].includes(s?.color) && typeof s.v === 'string' && s.v.length === 512 && HEX.test(s.v);
+function relearn(learned, samples) {
+  let list = Array.isArray(learned) ? learned.slice() : [];
+  for (const s of samples) {
+    const at = typeof s.at === 'string' && AT.test(s.at) ? s.at : null;
+    if (at) list = list.filter(x => x.at !== at);   // 同じマスの前の覚え方（間違いだったかもしれない）は外す
+    list.push({ code: s.code, bg: s.bg, color: s.color, v: s.v, ...(at ? { at } : {}) });
+  }
+  const seen = new Map();
+  list = list.reverse().filter(x => { const k = [x.code, x.bg, x.color].join('|'), n = (seen.get(k) ?? 0) + 1; seen.set(k, n); return n <= LEARN_EACH; }).reverse();
+  return list.slice(-LEARN_MAX);
+}
 function learnReader(reader, input, codes, people) {
   const next = structuredClone(reader ?? { codes: {}, weeks: {}, names: {}, order: [] });
-  for (const s of Array.isArray(input?.codes) ? input.codes.slice(0, 600) : []) {
-    if (!Object.hasOwn(codes, s?.code) || !['light', 'yellow', 'green', 'gray'].includes(s.bg) || !['dark', 'red', 'white'].includes(s.color) || typeof s.v !== 'string' || s.v.length !== 512 || !HEX.test(s.v)) continue;
-    const prefix = `${s.code}#${s.bg}/${s.color}#`, own = Object.keys(next.codes).filter(k => k.startsWith(prefix));
-    let near = null, top = -1;
-    for (const k of own) { const c = hexCorr(next.codes[k].v, s.v); if (c > top) { top = c; near = k; } }
-    if (near && (top >= .9 || own.length >= 4)) blend(next.codes[near], s.v);
-    else next.codes[prefix + own.length] = { bg: s.bg, color: s.color, n: 1, v: s.v };
-  }
+  const samples = (Array.isArray(input?.codes) ? input.codes.slice(0, 600) : []).filter(s => Object.hasOwn(codes, s?.code) && shapeOk(s));
+  if (samples.length) next.learned = relearn(next.learned, samples);
   for (const s of Array.isArray(input?.names) ? input.names.slice(0, 100) : []) {
     if (!people.some(p => p.id === s?.id) || typeof s.v !== 'string' || s.v.length !== 16 * 72 || !HEX.test(s.v) || !Number.isInteger(s.width) || s.width < 8 || s.width > 72) continue;
     const t = next.names[s.id];
@@ -164,7 +170,17 @@ const jstMonthKey = (t = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZ
 const monthDiff = (a, b) => { const [ay, am] = a.split('-').map(Number), [by, bm] = b.split('-').map(Number); return (by - ay) * 12 + (bm - am); };
 const KEEP_MONTHS = 13;   // 終わった月から1年たったら（例：2026-10 は 2027-11 に）シフトも消す
 function blankData(seed) {
-  return { version: 1, self: 'me', codes: structuredClone(seed.codes), people: [{ id: 'me', name: '自分', aliases: [] }], months: {}, revision: 0, history: [], inbox: [], reader: structuredClone(seed.reader) };
+  return { version: 1, self: 'me', codes: structuredClone(seed.codes), people: [{ id: 'me', name: '自分', aliases: [] }], months: {}, revision: 0, history: [], inbox: [], reader: { ...structuredClone(seed.reader), learned: [], learnVersion: 2 } };
+}
+// 読み取りの見本の作り直し（2026-11-27・1回だけ）：これまでは自動で読んだだけの結果からも記号の形を平均に混ぜて覚えていたので、
+// 取り違えやすい B と D には間違えた形が混ざっているかもしれない。B と D の見本だけ最初の状態に戻す。
+// ほかの記号（足した記号を含む）・氏名の見本はそのまま残す。これからの覚え方は learned（1マスずつ）。
+function resetReaderBD(reader, seed) {
+  const next = structuredClone(reader ?? {}), base = seed?.reader?.codes ?? {};
+  next.codes = Object.fromEntries(Object.entries(next.codes ?? {}).filter(([k]) => !/^[BD]#/.test(k)));
+  for (const [k, t] of Object.entries(base)) if (/^[BD]#/.test(k)) next.codes[k] = structuredClone(t);
+  next.learned = []; next.learnVersion = 2;
+  return next;
 }
 // 終わった月の登録済みシフトは閲覧のみ。まだ登録していない過去の月を新しく入れることはできる。
 function prepareLocal(data, files, current) {
@@ -228,6 +244,7 @@ function createLocal(adapter, { seed, now = () => Date.now() } = {}) {
     async open() {
       data = await adapter.get('kv', 'data') ?? blankData(seed);
       meta = await adapter.get('kv', 'meta') ?? {};
+      if (data.reader && data.reader.learnVersion !== 2) await save({ ...structuredClone(data), reader: resetReaderBD(data.reader, seed) }).catch(() => {});
       await local.tidy();
       return structuredClone(data);
     },
@@ -239,6 +256,8 @@ function createLocal(adapter, { seed, now = () => Date.now() } = {}) {
       // どの記録からも使われていない画像（途中で止まった保存の残りなど）も消す。
       const used = new Set(next.inbox.filter(i => !i.imageDeleted).map(i => i.id));
       for (const id of await adapter.keys('images').catch(() => [])) if (!used.has(id)) { await adapter.del('images', id).catch(() => {}); drop.push(id); }
+      // マスの形（shapes:年月）も、その月のシフトと同じ期限で消す。
+      for (const k of await adapter.keys('kv').catch(() => [])) if (typeof k === 'string' && k.startsWith('shapes:') && monthDiff(k.slice(7), jstMonthKey(t)) >= KEEP_MONTHS) await adapter.del('kv', k).catch(() => {});
       if (changed) await save(next).catch(() => {});
       meta.lastSeen = Math.max(meta.lastSeen ?? 0, t);
       await adapter.put('kv', 'meta', meta).catch(() => {});
@@ -276,7 +295,10 @@ function createLocal(adapter, { seed, now = () => Date.now() } = {}) {
         if (p === '/api/image-draft') return local.saveDraft(body);
         if (p === '/api/person') return local.renamePerson(body);
         if (p === '/api/code') return body?.remove ? local.removeCode(body) : local.addCode(body);
-        if (p === '/api/reader-learn') { const next = structuredClone(data); next.reader = learnReader(data.reader, body, data.codes, data.people); await save(next); return { data: structuredClone(data) }; }
+        if (p === '/api/reader-learn') {
+          await local.keepShapes(body?.shapes);
+          const next = structuredClone(data); next.reader = learnReader(data.reader, body, data.codes, data.people); await save(next); return { data: structuredClone(data) };
+        }
         if (p === '/api/images') return local.receiveImages(body.files);
       }
       fail('見つかりません。', 404);
@@ -361,6 +383,7 @@ function createLocal(adapter, { seed, now = () => Date.now() } = {}) {
       const next = structuredClone(data);
       delete next.codes[code];
       if (next.reader?.codes) for (const k of Object.keys(next.reader.codes)) if (k.startsWith(`${code}#`)) delete next.reader.codes[k];
+      if (Array.isArray(next.reader?.learned)) next.reader.learned = next.reader.learned.filter(x => x.code !== code);
       await save(next); return { data: structuredClone(data) };
     },
     async editCell({ key, day, id, code, revision }) {
@@ -373,6 +396,9 @@ function createLocal(adapter, { seed, now = () => Date.now() } = {}) {
       if (before === code) return { data: structuredClone(data), unchanged: true };
       const next = structuredClone(data);
       cells[day - 1] = code; next.months[key].shifts[id] = cells.join(' ');
+      // 画像から登録したマスなら、そのマスの形を正しい記号として覚え直す（前に違う記号で覚えていたら、それは外す）。
+      const shape = (await adapter.get('kv', `shapes:${key}`).catch(() => null))?.[id]?.[day];
+      if (shapeOk(shape) && next.reader) next.reader.learned = relearn(next.reader.learned, [{ code, bg: shape.bg, color: shape.color, v: shape.v, at: `${key}/${day}/${id}` }]);
       (next.history ??= []).push({ kind: 'edit', at: new Date(now()).toISOString(), files: [{ file: '勤務表から修正' }], changes: 1, months: [key], edit: { id, name: person?.name ?? id, day, before, after: code } });
       await save(next); return { data: structuredClone(data), unchanged: false, before };
     },
@@ -414,6 +440,17 @@ function createLocal(adapter, { seed, now = () => Date.now() } = {}) {
       target.draftVersion = version + 1; target.draftSavedAt = new Date(now()).toISOString();
       await save(next);
       return { version: target.draftVersion, savedAt: target.draftSavedAt };
+    },
+    // 画像から登録した月の、マスごとの形（{ key, cells: { 人のID: { 日: { bg, color, v } } } }）を残す。
+    // あとでカレンダーでそのマスを直したとき、覚え直しに使う。シフトとは別の場所（kv の shapes:年月）に置く（毎回の保存を重くしない）。
+    async keepShapes(shapes) {
+      if (!shapes || typeof shapes.key !== 'string' || !/^(20\d{2}|2100)-(0[1-9]|1[0-2])$/.test(shapes.key) || !shapes.cells || typeof shapes.cells !== 'object') return;
+      const all = (await adapter.get('kv', `shapes:${shapes.key}`).catch(() => null)) ?? {};
+      for (const [id, days] of Object.entries(shapes.cells).slice(0, 100)) {
+        if (!data.people.some(p => p.id === id) || !days || typeof days !== 'object') continue;
+        for (const [d, s] of Object.entries(days)) if (/^(?:[1-9]|[12]\d|3[01])$/.test(d) && shapeOk(s)) (all[id] ??= {})[d] = { bg: s.bg, color: s.color, v: s.v };
+      }
+      await adapter.put('kv', `shapes:${shapes.key}`, all).catch(() => {});
     },
     async receiveImages(files) {
       if (!Array.isArray(files) || !files.length || files.length > 5) fail('画像は1回に1〜5枚選んでください。');
@@ -479,7 +516,7 @@ function memoryAdapter() {
   const m = { kv: new Map(), images: new Map() };
   return { m, get: async (s, k) => structuredClone(m[s].get(k)), put: async (s, k, v) => { m[s].set(k, s === 'images' ? v : structuredClone(v)); }, del: async (s, k) => { m[s].delete(k); }, keys: async s => [...m[s].keys()] };
 }
-const exported = { createLocal, idbAdapter, memoryAdapter, cleanup, clockOk, prepareLocal, jstMonthKey, monthDiff, blankData, csvRows, prepare, learnReader, imageSize };
+const exported = { createLocal, idbAdapter, memoryAdapter, cleanup, clockOk, prepareLocal, jstMonthKey, monthDiff, blankData, csvRows, prepare, learnReader, resetReaderBD, relearn, imageSize };
 if (typeof module !== 'undefined') module.exports = exported;
 if (typeof window !== 'undefined') window.LocalShiftLib = exported;
 })();

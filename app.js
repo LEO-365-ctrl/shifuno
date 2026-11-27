@@ -1251,17 +1251,24 @@ async function saveImageDraft(item, draft) {
   const saved = await api(`/api/image-draft?id=${item.id}`);
   return api('/api/image-draft', { id: item.id, draft, version: saved.version });
 }
-// 確定した内容で、記号と氏名の見本を少しずつ育てる（次の画像ほど読みやすくなる）。失敗しても登録には影響しない。
-function learnFromRead(read, draft) {
-  if (!read || draft.names.length !== read.columns.length) return;
-  const codes = [], names = [], order = [];
+// 登録した内容で、記号と氏名の見本を育てる（次の画像ほど読みやすくなる）。失敗しても登録には影響しない。
+// checked：確認の画面で確かめて保存したとき。記号の形はこのときだけ覚える（自動で読んだだけの結果は、読み違いをそのまま覚えてしまうので覚えない）。
+// どちらのときも、マスごとの形（shapes）は残しておく。あとでカレンダーでそのマスを直すと、その形を正しい記号として覚え直す（local-store.js）。
+function learnFromRead(read, draft, checked) {
+  if (!read || !draft.month || draft.names.length !== read.columns.length) return;
+  const codes = [], names = [], order = [], cells = {};
   read.columns.forEach((col, k) => {
     const label = draft.names[k], p = personByLabel(label);
     order.push(p?.id ?? null);
     if (p && col.nameSample) names.push({ id: p.id, v: col.nameSample.v, width: Math.min(col.nameSample.width, Math.round(16 * hanCount(p.name) * 1.05)) });
-    col.cells.forEach((c, i) => { const code = draft.cells[label]?.[i + 1]; if (c.sample && code && Object.hasOwn(DATA.codes, code)) codes.push({ code, ...c.sample }); });
+    col.cells.forEach((c, i) => {
+      if (!c.sample) return;
+      if (p) (cells[p.id] ??= {})[i + 1] = c.sample;
+      const code = draft.cells[label]?.[i + 1];
+      if (checked && code && Object.hasOwn(DATA.codes, code)) codes.push({ code, ...c.sample, ...(p ? { at: `${draft.month}/${i + 1}/${p.id}` } : {}) });
+    });
   });
-  api('/api/reader-learn', { codes, names, order }).then(r => { if (!job || job.done) acceptData(r.data); else Object.assign(DATA, { reader: r.data.reader, revision: r.data.revision }); }).catch(() => {});
+  api('/api/reader-learn', { codes, names, order, shapes: { key: draft.month, cells } }).then(r => { if (!job || job.done) acceptData(r.data); else Object.assign(DATA, { reader: r.data.reader, revision: r.data.revision }); }).catch(() => {});
 }
 // 読み取った結果をマス目の図で見せる：列ごとに順に立ち上がり、読めなかったマスだけが点滅する。
 function showReadMap(read) {
@@ -1315,7 +1322,7 @@ async function importImages(files, alive) {
         setStep(3);
         const result = await api('/api/commit', { files: payload, revision: prepared.revision, imageIds: [item.id] }); if (!alive()) return;
         acceptData(result.data); importResultKey = prepared.months[0];
-        learnFromRead(read, plan.draft);
+        learnFromRead(read, plan.draft, false);
         outcomes.push({ file, item, state: 'auto', month: read.month, changes: result.plan.changes.length, same: result.plan.same, warnings: plan.warnings, read });
         continue;
       }
@@ -2013,9 +2020,9 @@ async function savePending() {
     const result = await api('/api/commit', { files: payload, revision: plan.revision, imageIds: job.pending.imageIds, draftVersions: job.pending.draftVersions });
     if (run !== importRun) return;
     acceptData(result.data); importResultKey = plan.months[0]; setStep(4);
-    // 画像から読み取った下書きを確認して保存したときは、直した所も含めて見本に学ばせる。
+    // 画像から読み取った下書きを確認して保存したときは、直した所も含めて見本に学ばせる（確かめた内容なので記号の形も覚える）。
     const entry = pendingJob.entry, cached = entry && readCache.get(entry.item.id);
-    if (cached?.read) { learnFromRead(cached.read, entry.snapshot()); readCache.delete(entry.item.id); }
+    if (cached?.read) { learnFromRead(cached.read, entry.snapshot(), true); readCache.delete(entry.item.id); }
     finishJob({ head: '保存が完了しました', title: result.unchanged ? 'すでに反映済みです' : 'シフトを登録しました', text: plan.months.map(fmtMonth).join('・'),
       stats: [[result.plan.changes.length, '反映'], [result.plan.same, '変更なし']], notes: ['この端末に保存しました。ほかの端末には送られません。'],
       actions: [['カレンダーで見る', 'primary', () => closeImporter(true)], closeAction()] });
